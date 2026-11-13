@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { clampScore, fitness, medal, medalFromSum, scoreSum } from '../public/js/score.js';
-import { evolutionStats, expandedIds, nextMove, pairKey, usedPairs } from '../public/js/evolve.js';
+import {
+  complementarityScore,
+  evolutionStats,
+  expandedIds,
+  isNearDuplicate,
+  jaccardSimilarity,
+  nextMove,
+  pairKey,
+  usedPairs,
+} from '../public/js/evolve.js';
 
 const idea = (id: number, sum: number | null, extra: any = {}) => {
   const base: any = { id, kind: 'expand', generation: 1, medalOverride: null, ...extra };
@@ -110,4 +119,122 @@ test('evolution stats leave seeds out and compare first and latest windows', () 
   assert.equal(s.best, 12);
   assert.equal(s.generation, 5);
   assert.equal(evolutionStats(ideas.slice(0, 5)).latest, null, 'no "latest" until there is more than one window');
+});
+
+test('jaccardSimilarity handles Unicode accurately and returns 0 for disjoint or empty texts', () => {
+  const sim = jaccardSimilarity('Şehir içi gürültü azaltma', 'Şehir içi gürültü önleme');
+  assert.ok(sim > 0.4 && sim < 1, `expected > 0.4 and < 1, got ${sim}`);
+  assert.equal(jaccardSimilarity('', ''), 0);
+  assert.equal(jaccardSimilarity('   ', 'test'), 0);
+  assert.equal(jaccardSimilarity('elma armut', 'kiraz vişne'), 0);
+});
+
+test('isNearDuplicate detects near-identical title+pitch pairs at threshold 0.65 while allowing distinct ones', () => {
+  const existing = [
+    {
+      title: 'Akıllı Trafik Işıkları',
+      pitch: 'Yapay zeka ile kavşaklarda araç yoğunluğuna göre dinamik sinyalizasyon optimizasyonu',
+    },
+  ];
+
+  const nearDuplicate = {
+    title: 'Akıllı Trafik Işığı Sistemi',
+    pitch: 'Yapay zeka ile kavşaklarda araç yoğunluğuna göre dinamik sinyalizasyon sağlama',
+  };
+
+  const distinct = {
+    title: 'Güneş Enerjili Sulama',
+    pitch: 'Tarlalarda nem sensörleri ve güneş panelleriyle otomatik damla sulama',
+  };
+
+  assert.equal(isNearDuplicate(nearDuplicate, existing, 0.65), true);
+  assert.equal(isNearDuplicate(distinct, existing, 0.65), false);
+  assert.equal(isNearDuplicate(nearDuplicate, [], 0.65), false);
+});
+
+test('complementarityScore handles missing fields, disjoint/complementary pairs, and penalizes identical keywords', () => {
+  // Missing fields -> returns 0, no NaN
+  assert.equal(complementarityScore(idea(1, 9), idea(2, 9)), 0);
+  assert.equal(complementarityScore(idea(1, null), idea(2, 9)), 0);
+  assert.equal(complementarityScore({ keywords: ['ai'] }, idea(2, 9)), 0);
+
+  // Rewards disjoint keywords + complementary weak/strong axes (> 0)
+  // idea A: weak originality (1), strong impact (5); keywords: ['iot', 'hardware']
+  // idea B: strong originality (5), weak impact (2); keywords: ['saas', 'cloud']
+  const ideaA = {
+    id: 1,
+    originality: 1,
+    feasibility: 4,
+    impact: 5,
+    keywords: ['iot', 'hardware'],
+  };
+  const ideaB = {
+    id: 2,
+    originality: 5,
+    feasibility: 4,
+    impact: 2,
+    keywords: ['saas', 'cloud'],
+  };
+  const compScore = complementarityScore(ideaA, ideaB);
+  assert.ok(compScore > 0, `expected > 0, got ${compScore}`);
+
+  // Penalizes identical keywords (< 0) with non-complementary axes
+  const ideaC = {
+    id: 3,
+    originality: 3,
+    feasibility: 3,
+    impact: 3,
+    keywords: ['ai', 'vision'],
+  };
+  const ideaD = {
+    id: 4,
+    originality: 3,
+    feasibility: 3,
+    impact: 3,
+    keywords: ['ai', 'vision'],
+  };
+  const penaltyScore = complementarityScore(ideaC, ideaD);
+  assert.ok(penaltyScore < 0, `expected < 0, got ${penaltyScore}`);
+});
+
+test('nextMove preserves mutationRate: 0 contract and triggers refine move when eligible', () => {
+  // Pool of 9-12 scored ideas
+  const ideas = [
+    idea(1, 10, { reason: 'Solid concept but needs clearer monetization' }),
+    idea(2, 11, { reason: 'High potential, execution plan is vague' }),
+    idea(3, 12, { reason: 'Great market fit, needs tech specification' }),
+  ];
+
+  // mutationRate: 0 still always returns 'combine'
+  for (let s = 0; s < 50; s++) {
+    const m = nextMove(ideas, [], { rng: rngFrom(s), mutationRate: 0 });
+    assert.equal(m?.type, 'combine');
+  }
+
+  // default mutationRate > 0 and refineRate: 1 returns { type: 'refine', idea }
+  const rng = rngFrom(42);
+  const mRefine = nextMove(ideas, [], { rng, refineRate: 1 });
+  assert.equal(mRefine?.type, 'refine');
+  // Highest fitness candidate should be picked (idea 3 with sum 12)
+  assert.equal(mRefine.idea.id, 3);
+
+  // Unjudged or empty-reason ideas are skipped for automatic refine
+  const unjudgedIdeas = [
+    idea(1, null, { reason: 'Has reason but unjudged' }),
+    idea(2, 10, { reason: '' }),
+    idea(3, 11, { reason: '   ' }),
+  ];
+  const mSkip = nextMove(unjudgedIdeas, [], { rng: rngFrom(1), refineRate: 1 });
+  assert.notEqual(mSkip?.type, 'refine');
+
+  // Ideas already in expandedIds are skipped for refine
+  const edges = [{ from: 3, to: 4 }];
+  const ideasWithChild = [
+    ...ideas,
+    { id: 4, kind: 'expand', generation: 2 },
+  ];
+  const mExpanded = nextMove(ideasWithChild, edges, { rng: rngFrom(10), refineRate: 1 });
+  if (mExpanded?.type === 'refine') {
+    assert.notEqual(mExpanded.idea.id, 3, 'idea 3 is already expanded so should not be refined');
+  }
 });
