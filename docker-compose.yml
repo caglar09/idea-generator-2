@@ -23,10 +23,13 @@ services:
       - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
       - CUSTOM_API_KEY=${CUSTOM_API_KEY:-}
     volumes:
-      # SQLite DB + WAL/SHM persistence
-      - ./data:/app/data
+      # Isolated SQLite DB + WAL/SHM persistence (Linux native volume)
+      - idea_data:/app/data
       # Claude Code project export bind mount
       - ${PROJECTS_DIR:-/Users/caglar/Desktop/ideas}:/projects
     extra_hosts:
       # Access host-local LLM servers (Ollama :11434, LM Studio :1234, MLX :8080)
       - "host.docker.internal:host-gateway"
+
+volumes:
+  idea_data:
