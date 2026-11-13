@@ -150,6 +150,16 @@ main { display: flex; min-height: 0; }
 .seg.on { background: #1c2a40; border-color: var(--accent); color: var(--text); }
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 12px 0; }
 .actions .btn { text-align: left; }
+.expand-row { grid-column: 1 / -1; display: flex; gap: 6px; }
+.expand-row .btn { flex: 0 0 auto; }
+.lens-select {
+  flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 8px; color: var(--text); cursor: pointer;
+  font-size: 13px; transition: background .15s, border-color .15s;
+}
+.lens-select:hover { background: #262b36; border-color: #3a4150; }
+.lens-select:focus { outline: none; border-color: var(--accent); }
+.lens-select option { background: var(--surface); color: var(--text); }
 .project { margin: 10px 0; }
 .project .path { font-size: 12px; color: var(--text-2); word-break: break-all; margin-bottom: 6px; }
 .spinoffs { display: grid; gap: 4px; margin: 10px 0; }

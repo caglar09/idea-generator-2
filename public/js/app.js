@@ -4,6 +4,7 @@ import { api, follow } from './api.js';
 import { $, h, clear, toast, debounce } from './dom.js';
 import { t, getLang, getLocale, setLang, applyI18n, errorText } from './i18n.js';
 import { Graph, KIND_COLORS } from './graph.js';
+import { LENSES } from './lenses.js';
 import { loadSettings, saveSettings, pushSettings, hasSavedSettings, ROLES, PROVIDER_IDS, providersInUse, DEFAULTS } from './settings.js';
 import { medal, scoreSum, fitness, CRITERIA } from './score.js';
 import { evolutionStats } from './evolve.js';
@@ -195,12 +196,28 @@ async function seedFromBar(ev) {
   }
 }
 
-async function expand(id) {
+async function expand(id, lens) {
   graph.setBusy([id], true);
   const clearGhosts = graph.addGhosts(graph.ghostsAround(id));
   try {
-    const r = await api('POST', `/api/ideas/${id}/expand`, {});
+    const r = await api('POST', `/api/ideas/${id}/expand`, { ...(lens ? { lens } : {}) });
     for (const i of r.ideas) { S.ideas.set(i.id, i); graph.upsert(i); }
+    graph.addEdges(r.edges);
+  } catch (e) {
+    fail(e);
+  } finally {
+    clearGhosts();
+    graph.setBusy([id], false);
+  }
+}
+
+async function refine(id) {
+  graph.setBusy([id], true);
+  const clearGhosts = graph.addGhosts(graph.ghostsAround(id, 1));
+  try {
+    const r = await api('POST', `/api/ideas/${id}/refine`, {});
+    S.ideas.set(r.idea.id, r.idea);
+    graph.upsert(r.idea);
     graph.addEdges(r.edges);
   } catch (e) {
     fail(e);
@@ -411,7 +428,15 @@ function renderIdea(idea) {
       medalBtn(null, t('medalAuto')), medalBtn(0, '–'), medalBtn(1, '🥉'), medalBtn(2, '🥈'), medalBtn(3, '🥇'),
     ),
     h('div', { class: 'actions' },
-      h('button', { class: 'btn primary', title: t('expandHint'), onclick: () => expand(idea.id) }, `＋ ${t('expand')}`),
+      h('div', { class: 'expand-row' },
+        h('button', { class: 'btn primary', title: t('expandHint'), onclick: () => expand(idea.id, $('#expand-lens')?.value) }, `＋ ${t('expand')}`),
+        h('select', { id: 'expand-lens', class: 'lens-select' },
+          h('option', { value: 'auto' }, t('lensAuto')),
+          ...LENSES.map((l) => h('option', { value: l.id }, l.labels[getLang()] ?? l.labels.en)),
+          h('option', { value: 'none' }, t('lensNone')),
+        ),
+      ),
+      h('button', { class: 'btn', title: t('refineHint'), onclick: () => refine(idea.id) }, `✨ ${t('refine')}`),
       h('button', { class: 'btn', onclick: () => { graph.setPick(idea.id); toast(t('combinePick')); } }, `⚡ ${t('combineWith')}`),
       h('button', { class: 'btn', onclick: () => rejudge(idea.id) }, t('rejudge')),
       h('button', { class: 'btn', title: t('announceHint'), onclick: () => announceDialog(idea) }, `📣 ${t('announce')}`),
