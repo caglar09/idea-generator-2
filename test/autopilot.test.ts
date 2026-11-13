@@ -105,6 +105,7 @@ test('autoStep with the real engine: judge first, grow a small pool, then breed'
     n++;
     const value =
       r.schemaName === 'expand' ? { ideas: [1, 2, 3].map((k) => ({ title: `Idé ${n}.${k}`, pitch: 'p' })) }
+      : r.schemaName === 'refine' ? { title: `Förfinad ${n}`, pitch: 'p' }
       : r.schemaName === 'judgement' ? { reason: 'r', originality: 2 + (n % 3), feasibility: 3, impact: 3, keywords: ['k'] }
       : { title: `Korsning ${n}`, pitch: 'p' };
     return { value, costUsd: 0 };
@@ -123,3 +124,53 @@ test('autoStep with the real engine: judge first, grow a small pool, then breed'
   assert.ok(ideas.every((i) => i.judgedAt), 'every step leaves its ideas judged');
   assert.ok(ideas.some((i) => i.kind === 'combine' && i.generation >= 2));
 });
+
+test('autoStep executes refine when nextMove selects a 9-12 idea with a reason', async () => {
+  const repo = openDb(':memory:');
+  let n = 0;
+  const chatCalls: ChatRequest[] = [];
+  const chat = async (r: ChatRequest) => {
+    chatCalls.push(r);
+    n++;
+    const value =
+      r.schemaName === 'refine' ? { title: `Förfinad ${n}`, pitch: 'Skarpare idé.' }
+      : r.schemaName === 'expand' ? { ideas: [1, 2, 3].map((k) => ({ title: `Idé ${n}.${k}`, pitch: 'p' })) }
+      : r.schemaName === 'judgement' ? { reason: 'r', originality: 3, feasibility: 4, impact: 3, keywords: ['k'] }
+      : { title: `Korsning ${n}`, pitch: 'p' };
+    return { value, costUsd: 0 };
+  };
+  const engine = createEngine({ repo, chat, settings: () => DEFAULT_APP_SETTINGS, gitInit: false });
+  const board = repo.createBoard({ title: 'RefineBoard' });
+
+  // Add 3 ideas, each judged with sum between 9 and 12 and a non-empty reason
+  const i1 = repo.insertIdea({ boardId: board.id, title: 'Idé 1', pitch: 'p1', kind: 'seed', x: 0, y: 0, generation: 0 });
+  const i2 = repo.insertIdea({ boardId: board.id, title: 'Idé 2', pitch: 'p2', kind: 'seed', x: 10, y: 10, generation: 0 });
+  const i3 = repo.insertIdea({ boardId: board.id, title: 'Idé 3', pitch: 'p3', kind: 'seed', x: 20, y: 20, generation: 0 });
+
+  repo.saveJudgement(i1.id, { originality: 4, feasibility: 3, impact: 3, reason: 'Kräver tydligare mekanism', keywords: ['k1'] }); // sum 10
+  repo.saveJudgement(i2.id, { originality: 3, feasibility: 3, impact: 3, reason: 'Bra potential', keywords: ['k2'] }); // sum 9
+  repo.saveJudgement(i3.id, { originality: 4, feasibility: 4, impact: 3, reason: 'Något dyr att skala', keywords: ['k3'] }); // sum 11
+
+  // Run autoStep until 'refine' is picked (with refineRate: 0.25 and mutationRate: 0.2, refine will be picked within several steps)
+  const steps: any[] = [];
+  for (let step = 0; step < 25; step++) {
+    const r = await engine.autoStep(board.id);
+    steps.push(r);
+    if (r.did === 'refine') break;
+  }
+
+  const refineStep = steps.find((s) => s.did === 'refine');
+  assert.ok(refineStep, `autoStep should execute refine: saw ${steps.map((s) => s.did).join(',')}`);
+  assert.equal(refineStep.ids?.length, 1);
+
+  // The refined idea should be judged
+  const refinedIdea = repo.getIdea(refineStep.ids![0]);
+  assert.ok(refinedIdea);
+  assert.equal(refinedIdea.kind, 'expand', 'stored with kind expand for SQLite compatibility');
+  assert.ok(refinedIdea.judgedAt, 'autoStep judges the refined child');
+
+  // Verify chat received refine schema
+  const refineCall = chatCalls.find((c) => c.schemaName === 'refine');
+  assert.ok(refineCall, 'chat was called with schema refine');
+});
+

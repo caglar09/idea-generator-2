@@ -16,6 +16,8 @@ let judgeScores = { originality: 3, feasibility: 3, impact: 3 };
 let judgeKeywords = ['Public Space', 'sound'];
 let failNext: Error | null = null;
 let xCitations: string[] = [];
+let combineOverride: ((attempt: number) => { title: string; pitch: string }) | null = null;
+let combineAttempt = 0;
 
 // Fake chat: answers by schema name, records every request.
 async function fakeChat(r: ChatRequest) {
@@ -28,6 +30,7 @@ async function fakeChat(r: ChatRequest) {
   const n = calls.length;
   const value =
     r.schemaName === 'expand' ? { ideas: [1, 2, 3].map((k) => ({ title: `"Barn ${n}.${k}."`, pitch: `Pitch ${k}` })) }
+    : r.schemaName === 'refine' ? { title: `Förfinad Idé ${n}`, pitch: 'Skarpare mekanism och genomförbarhet.' }
     : r.schemaName === 'judgement' ? { reason: 'Stark mekanism, oklar kund.', ...judgeScores, keywords: judgeKeywords }
     : r.schemaName === 'summary' ? { headline: 'Tavlan rör sig mot ljud.', themes: [{ name: 'Ljud', insight: 'Allt låter.', ideas: ['Lånecyklar'] }], strongest: [{ title: 'Korsning', why: 'Konkret.' }], gaps: ['Ingen tänker på natten.'], nextSteps: ['Korsa A och B.'] }
     : r.schemaName === 'synthesis' ? { headline: 'Bänkarna dominerar.', insights: ['i1', 'i2', 'i3'], standouts: [{ title: 'Sjungande parkbänk', board: 'X', why: 'w' }], opportunities: ['o1', 'o2'], nextSteps: ['n1', 'n2'] }
@@ -41,6 +44,7 @@ async function fakeChat(r: ChatRequest) {
         { id: '2610.1', title: 'Rumsljud', summary: 'S', hook: 'H' },
         { id: '9999.9', title: 'Påhittad', summary: 'S', hook: 'H' },
       ] }
+    : r.schemaName === 'combine' && combineOverride ? combineOverride(++combineAttempt)
     : { title: r.schemaName === 'seed' ? 'Destillerat frö' : 'Korsning', pitch: 'En kombinerad pitch.' };
   return { value, costUsd: 0.001, citations: r.schemaName === 'leads' ? xCitations : [] };
 }
@@ -397,3 +401,104 @@ test('report: totals, every project, per-board insights, saved conclusions, Mark
   assert.match(md, /## Slutsatser/);
   assert.match(md, /cd ".*sjungande-bank" && claude/);
 });
+
+test('POST /api/ideas/:id/expand with lens options: specific, fallback, and none', async () => {
+  const board = await newBoard({ goal: 'Lins-test' });
+  const s = await seed(board.id, 'Frö för lins');
+  await engine.idle();
+
+  // 1. Specific valid lens: constraint
+  const res1 = await api('POST', `/api/ideas/${s.id}/expand`, { lens: 'constraint' });
+  assert.equal(res1.status, 200);
+  const call1 = lastCall('expand');
+  assert.match(call1.user, /Creative lens \(constraint\):/);
+  assert.match(call1.user, /Apply an extreme constraint to the idea/);
+
+  // 2. Bogus lens: safely falls back to a valid rotated lens without error
+  const res2 = await api('POST', `/api/ideas/${s.id}/expand`, { lens: 'bogus<script>' });
+  assert.equal(res2.status, 200);
+  const call2 = lastCall('expand');
+  assert.match(call2.user, /Creative lens \([a-z]+\):/);
+
+  // 3. 'none': injects no lens
+  const res3 = await api('POST', `/api/ideas/${s.id}/expand`, { lens: 'none' });
+  assert.equal(res3.status, 200);
+  const call3 = lastCall('expand');
+  assert.ok(!call3.user.includes('Creative lens ('), 'lens none should not inject any lens');
+});
+
+test('POST /api/ideas/:id/refine creates 1 child with kind expand, gen+1, single parent edge, background judgement', async () => {
+  const board = await newBoard({ goal: 'Förfina idéer' });
+  // Test on an unjudged seed with no reason
+  const s = await seed(board.id, 'Rå idé utan motivering');
+  assert.equal(s.reason, null);
+
+  const res = await api('POST', `/api/ideas/${s.id}/refine`);
+  assert.equal(res.status, 200);
+  const { idea, edges } = res.data;
+  assert.ok(idea && idea.id);
+  assert.equal(idea.kind, 'expand', 'stored with kind expand for SQLite compatibility');
+  assert.equal(idea.generation, s.generation + 1);
+  assert.deepEqual(edges, [{ from: s.id, to: idea.id }]);
+
+  // Background judgement queued and finishes
+  await engine.idle();
+  const inDb = repo.getIdea(idea.id);
+  assert.ok(inDb?.judgedAt, 'refine queues background judgement');
+});
+
+test('duplicate guard in combine: retries once with avoidHint if first attempt is duplicate', async () => {
+  const board = await newBoard({ goal: 'Duplett-skydd' });
+  const a = await seed(board.id, 'Idé Alpha');
+  const b = await seed(board.id, 'Idé Beta');
+  await engine.idle();
+
+  // Create an existing idea on the board with specific title and pitch
+  const duplicateTitle = 'Existerande Fånga Regnvatten';
+  const duplicatePitch = 'Ett system som samlar och filtrerar takvatten för trädgårdar i staden.';
+  repo.insertIdea({
+    boardId: board.id,
+    title: duplicateTitle,
+    pitch: duplicatePitch,
+    kind: 'seed',
+    x: 100,
+    y: 100,
+    generation: 0,
+  });
+
+  // Configure combineOverride:
+  // Attempt 1: returns duplicate of existing idea
+  // Attempt 2: returns a distinct idea
+  combineAttempt = 0;
+  combineOverride = (att: number) => {
+    if (att === 1) {
+      return { title: duplicateTitle, pitch: duplicatePitch };
+    }
+    return { title: 'Helt Ny Korsning', pitch: 'En unik mekanism som inte liknar något annat.' };
+  };
+
+  const combineCallsBefore = calls.filter((c) => c.schemaName === 'combine').length;
+  const res = await api('POST', `/api/boards/${board.id}/combine`, { a: a.id, b: b.id });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.idea.title, 'Helt Ny Korsning');
+
+  const combineCallsAfter = calls.filter((c) => c.schemaName === 'combine');
+  assert.equal(combineCallsAfter.length - combineCallsBefore, 2, 'retried exactly once (total 2 LLM calls)');
+
+  // Verify avoidHint was passed on the second call
+  const secondCall = combineCallsAfter.at(-1)!;
+  assert.match(secondCall.user, /AVOIDANCE GUIDANCE:/);
+  assert.match(secondCall.user, /Too similar to existing idea "Existerande Fånga Regnvatten"/);
+
+  // Test duplicate on attempt 2 as well: never loops forever (at most 1 retry, 2 calls max)
+  combineAttempt = 0;
+  combineOverride = () => ({ title: duplicateTitle, pitch: duplicatePitch });
+  const countBefore2 = calls.filter((c) => c.schemaName === 'combine').length;
+  const res2 = await api('POST', `/api/boards/${board.id}/combine`, { a: a.id, b: b.id });
+  assert.equal(res2.status, 200);
+  const countAfter2 = calls.filter((c) => c.schemaName === 'combine').length;
+  assert.equal(countAfter2 - countBefore2, 2, 'never loops forever even if second attempt is also duplicate');
+
+  combineOverride = null;
+});
+

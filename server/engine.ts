@@ -12,7 +12,8 @@ import { fetchPapers as realFetchPapers, researchLeads, xLeads } from './leads.t
 import { writeBrief, writeProject } from './project.ts';
 import { ProviderError, type AppSettings, type ChatFn, type Role } from './providers.ts';
 import { fitness, isJudged, medal, scoreSum } from '../public/js/score.js';
-import { nextMove } from '../public/js/evolve.js';
+import { isNearDuplicate, nextMove } from '../public/js/evolve.js';
+import { getLens, pickLens } from '../public/js/lenses.js';
 
 export class AppError extends Error {
   status: number;
@@ -81,6 +82,19 @@ export function createEngine(deps: Deps) {
   const llm = makeLLM(deps.chat);
   const bus = createBus();
   const judging = new Set<number>();
+  const recentLenses = new Map<number, string[]>();
+
+  function resolveLens(boardId: number, requested?: string) {
+    if (requested === 'none') return undefined;
+    if (requested && requested !== 'auto') {
+      const direct = getLens(requested);
+      if (direct) return direct;
+    }
+    const recent = recentLenses.get(boardId) ?? [];
+    const picked = pickLens(recent);
+    recentLenses.set(boardId, [...recent, picked.id].slice(-3));
+    return picked;
+  }
 
   const mustBoard = (id: number) => {
     const b = repo.getBoard(id);
@@ -195,11 +209,22 @@ export function createEngine(deps: Deps) {
 
   // ---------------------------------------------------------------- creating ideas
 
-  async function doExpand(parentId: number) {
+  async function doExpand(parentId: number, opts?: { lens?: string }) {
     const parent = mustIdea(parentId);
     const board = mustBoard(parent.boardId);
+    const lineage = repo.lineage(parent.id, 3);
+    const lens = resolveLens(board.id, opts?.lens);
     const { ideas } = await call(board.id, () =>
-      llm.expand({ model: modelFor(board, 'expand'), flow: board.config.flow, board, idea: parent, existingTitles: titles(board.id), lang: board.config.lang }),
+      llm.expand({
+        model: modelFor(board, 'expand'),
+        flow: board.config.flow,
+        board,
+        idea: parent,
+        existingTitles: titles(board.id),
+        lang: board.config.lang,
+        lineage,
+        lens,
+      }),
     );
     const spots = arcPositions(parent, repo.parentsOf(parent.id)[0] ?? null, ideas.length);
     const created = ideas.map((i, n) =>
@@ -217,9 +242,40 @@ export function createEngine(deps: Deps) {
     const a = mustIdea(aId);
     const c = mustIdea(bId);
     if (a.boardId !== board.id || c.boardId !== board.id) throw new AppError(400, 'bad_pair', 'Ideas belong to another board');
-    const { idea } = await call(board.id, () =>
-      llm.combine({ model: modelFor(board, 'combine'), flow: board.config.flow, board, a, b: c, existingTitles: titles(board.id), lang: board.config.lang }),
+    const lineageA = repo.lineage(a.id, 2);
+    const lineageB = repo.lineage(c.id, 2);
+    const existing = repo.listIdeas(board.id);
+    let { idea } = await call(board.id, () =>
+      llm.combine({
+        model: modelFor(board, 'combine'),
+        flow: board.config.flow,
+        board,
+        a,
+        b: c,
+        existingTitles: titles(board.id),
+        lang: board.config.lang,
+        lineageA,
+        lineageB,
+      }),
     );
+    if (isNearDuplicate(idea, existing, 0.72)) {
+      const avoidHint = `Too similar to existing idea "${idea.title}". Produce a genuinely distinct mechanism.`;
+      const retry = await call(board.id, () =>
+        llm.combine({
+          model: modelFor(board, 'combine'),
+          flow: board.config.flow,
+          board,
+          a,
+          b: c,
+          existingTitles: titles(board.id),
+          lang: board.config.lang,
+          lineageA,
+          lineageB,
+          avoidHint,
+        }),
+      );
+      idea = retry.idea;
+    }
     const dx = c.x - a.x, dy = c.y - a.y, len = Math.hypot(dx, dy) || 1; // midpoint, nudged off the line
     const created = repo.insertIdea(
       {
@@ -230,6 +286,40 @@ export function createEngine(deps: Deps) {
       [a.id, c.id],
     );
     const edges = [{ from: a.id, to: created.id }, { from: c.id, to: created.id }];
+    emitIdeas(board.id, [created]);
+    bus.emit(board.id, { type: 'edges', edges });
+    return { idea: created, edges };
+  }
+
+  async function doRefine(parentId: number) {
+    const parent = mustIdea(parentId);
+    const board = mustBoard(parent.boardId);
+    const grandparent = repo.parentsOf(parent.id)[0] ?? null;
+    const lineage = repo.lineage(parent.id, 3);
+    const { idea } = await call(board.id, () =>
+      llm.refine({
+        model: modelFor(board, 'expand'),
+        flow: board.config.flow,
+        board,
+        idea: parent,
+        existingTitles: titles(board.id),
+        lang: board.config.lang,
+        lineage,
+      }),
+    );
+    const pos = arcPositions(parent, grandparent, 1)[0];
+    const created = repo.insertIdea(
+      {
+        boardId: board.id,
+        ...idea,
+        kind: 'expand',
+        x: pos.x,
+        y: pos.y,
+        generation: parent.generation + 1,
+      },
+      [parent.id],
+    );
+    const edges = [{ from: parent.id, to: created.id }];
     emitIdeas(board.id, [created]);
     bus.emit(board.id, { type: 'edges', edges });
     return { idea: created, edges };
@@ -276,9 +366,15 @@ export function createEngine(deps: Deps) {
       return { idea };
     },
 
-    async expand(ideaId: number) {
-      const out = await doExpand(ideaId);
+    async expand(ideaId: number, opts?: { lens?: string }) {
+      const out = await doExpand(ideaId, opts);
       queueJudge(out.ideas.map((i) => i.id));
+      return out;
+    },
+
+    async refine(ideaId: number) {
+      const out = await doRefine(ideaId);
+      queueJudge([out.idea.id]);
       return out;
     },
 
@@ -443,7 +539,7 @@ export function createEngine(deps: Deps) {
      * tournament selection) or mutate (expand a strong idea). Awaits its own
      * judgements so the next step sees the scores.
      */
-    async autoStep(boardId: number): Promise<{ did: 'idle' | 'judge' | 'expand' | 'combine'; reason?: string; ids?: number[] }> {
+    async autoStep(boardId: number): Promise<{ did: 'idle' | 'judge' | 'expand' | 'combine' | 'refine'; reason?: string; ids?: number[] }> {
       mustBoard(boardId);
       const ideas = repo.listIdeas(boardId);
       if (!ideas.length) return { did: 'idle', reason: 'empty' };
@@ -457,8 +553,13 @@ export function createEngine(deps: Deps) {
         await judgeAll(unjudged.map((i) => i.id));
         return { did: 'judge', ids: unjudged.map((i) => i.id) };
       }
-      const move = nextMove(ideas, repo.listEdges(boardId), { busy: judging });
+      const move = nextMove(ideas, repo.listEdges(boardId), { busy: judging, refineRate: 0.25 });
       if (!move) return { did: 'idle', reason: 'nothing_to_do' };
+      if (move.type === 'refine') {
+        const r = await doRefine(move.idea.id);
+        await judgeAll([r.idea.id]);
+        return { did: 'refine', ids: [r.idea.id] };
+      }
       if (move.type === 'expand') {
         const r = await doExpand(move.idea.id);
         await judgeAll(r.ideas.map((i) => i.id));
