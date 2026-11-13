@@ -9,7 +9,14 @@ import type { ChatFn } from './providers.ts';
 export type { ChatFn, ChatRequest } from './providers.ts';
 
 export type Lang = 'sv' | 'en' | 'tr';
+export type Lens = { id: string; prompt: string };
 type Pitch = { title: string; pitch: string };
+export type ScoredPitch = Pitch & Partial<{
+  originality: number | null;
+  feasibility: number | null;
+  impact: number | null;
+  reason: string | null;
+}>;
 type Flow = { system: string; expand: string; combine: string };
 type BoardCtx = { goal: string };
 export type Judgement = { originality: number; feasibility: number; impact: number; reason: string; keywords: string[] };
@@ -91,6 +98,31 @@ function context(board: BoardCtx, existingTitles: string[]) {
 }
 
 const fmtIdea = (i: Pitch) => (i.pitch ? `${i.title}: ${i.pitch}` : i.title);
+
+export function formatIdeaDetails(i: ScoredPitch): string {
+  const base = fmtIdea(i);
+  const scoreParts: string[] = [];
+  if (i.originality != null) scoreParts.push(`Originality ${i.originality}/5`);
+  if (i.feasibility != null) scoreParts.push(`Feasibility ${i.feasibility}/5`);
+  if (i.impact != null) scoreParts.push(`Impact ${i.impact}/5`);
+
+  const reasonText = i.reason?.trim();
+  const notes: string[] = [];
+  if (scoreParts.length) notes.push(scoreParts.join(', '));
+  if (reasonText) notes.push(`Jury note: ${reasonText}`);
+
+  if (!notes.length) return base;
+  return `${base}\n(Scores: ${notes.join(' — ')})`;
+}
+
+export function formatLineage(lineage?: Pitch[], label?: string): string {
+  if (!lineage || !lineage.length) return '';
+  const items = lineage.slice(-3);
+  const header = label
+    ? `Lineage for ${label} (earlier generations, newest last):`
+    : 'Lineage / ancestors (earlier generations, newest last):';
+  return [header, ...items.map((i) => `- ${fmtIdea(i)}`)].join('\n');
+}
 
 export const JUDGE_SYSTEM = `You are a strict, experienced innovation jury. You score ideas on three criteria, each an integer 1–5.
 
@@ -193,10 +225,22 @@ export function makeLLM(chat: ChatFn) {
   });
 
   return {
-    async expand(a: { model: string; flow: Flow; board: BoardCtx; idea: Pitch; existingTitles: string[]; lang: Lang }) {
+    async expand(a: {
+      model: string;
+      flow: Flow;
+      board: BoardCtx;
+      idea: ScoredPitch;
+      existingTitles: string[];
+      lang: Lang;
+      lineage?: Pitch[];
+      lens?: Lens;
+    }) {
+      const lensBlock = a.lens ? `Creative lens (${a.lens.id}): ${a.lens.prompt}` : '';
       const user = [
         a.flow.expand,
-        `The concept:\n${fmtIdea(a.idea)}`,
+        `The concept:\n${formatIdeaDetails(a.idea)}`,
+        formatLineage(a.lineage),
+        lensBlock,
         context(a.board, a.existingTitles),
         languageRule(a.lang),
       ]
@@ -208,17 +252,68 @@ export function makeLLM(chat: ChatFn) {
       return { ideas: ideas.slice(0, 3), costUsd };
     },
 
-    async combine(a: { model: string; flow: Flow; board: BoardCtx; a: Pitch; b: Pitch; existingTitles: string[]; lang: Lang }) {
+    async combine(a: {
+      model: string;
+      flow: Flow;
+      board: BoardCtx;
+      a: ScoredPitch;
+      b: ScoredPitch;
+      existingTitles: string[];
+      lang: Lang;
+      lineageA?: Pitch[];
+      lineageB?: Pitch[];
+      avoidHint?: string;
+    }) {
+      const avoidBlock = a.avoidHint ? `AVOIDANCE GUIDANCE:\n${a.avoidHint}` : '';
       const user = [
         a.flow.combine,
-        `Idea 1:\n${fmtIdea(a.a)}`,
-        `Idea 2:\n${fmtIdea(a.b)}`,
+        `Idea 1:\n${formatIdeaDetails(a.a)}`,
+        formatLineage(a.lineageA, 'Idea 1'),
+        `Idea 2:\n${formatIdeaDetails(a.b)}`,
+        formatLineage(a.lineageB, 'Idea 2'),
+        avoidBlock,
         context(a.board, a.existingTitles),
         languageRule(a.lang),
       ]
         .filter(Boolean)
         .join('\n\n');
       const { value, costUsd } = await gen(a.model, a.flow.system, user, 'combine', PITCH_SCHEMA);
+      const idea = tidy(value);
+      if (!idea.title) throw new Error('The model returned no idea');
+      return { idea, costUsd };
+    },
+
+    async refine(a: {
+      model: string;
+      flow: Flow;
+      board: BoardCtx;
+      idea: ScoredPitch;
+      existingTitles: string[];
+      lang: Lang;
+      lineage?: Pitch[];
+    }) {
+      const instruction = a.idea.reason?.trim()
+        ? `Refine this idea. Keep the core mechanism and strengths, but directly address and fix the jury's critique: "${a.idea.reason.trim()}". Make it sharper, more feasible, and compelling without losing what made it interesting.`
+        : 'Refine this idea. Keep the core mechanism, but tighten its clarity, concrete feasibility, and impact. Make it sharper and more compelling.';
+
+      const user = [
+        instruction,
+        `The concept to refine:\n${formatIdeaDetails(a.idea)}`,
+        formatLineage(a.lineage),
+        context(a.board, a.existingTitles),
+        languageRule(a.lang),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const { value, costUsd } = await chat({
+        model: a.model,
+        system: a.flow.system,
+        user,
+        schemaName: 'refine',
+        schema: PITCH_SCHEMA,
+        temperature: 0.7,
+      });
       const idea = tidy(value);
       if (!idea.title) throw new Error('The model returned no idea');
       return { idea, costUsd };
