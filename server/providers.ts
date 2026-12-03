@@ -150,6 +150,13 @@ export function extractJson(text: string) {
 const promptJsonRule = (schema: object) =>
   `\n\nRespond with ONLY a JSON object that matches this JSON Schema. No prose, no code fences.\n${JSON.stringify(schema)}`;
 
+/** Scale whichever output-limit field is active on an OpenAI-compatible payload. */
+function boostOutputLimit(body: Record<string, any>, cap = 16000) {
+  const key = 'max_completion_tokens' in body ? 'max_completion_tokens' : 'max_tokens';
+  const cur = Number(body[key]) || 1200;
+  body[key] = Math.min(cap, Math.max(cur * 4, 4000));
+}
+
 async function openaiChat(settings: AppSettings, p: ProviderId, model: string, r: ChatRequest): Promise<ChatResult> {
   const base = baseFor(settings, p);
   if (!base) throw new ProviderError('no_base_url', `${PROVIDERS[p].label}: set a base URL in Settings`);
@@ -166,8 +173,8 @@ async function openaiChat(settings: AppSettings, p: ProviderId, model: string, r
 
   let jsonMode: 'schema' | 'prompt' = p === 'mlx' ? 'prompt' : 'schema';
   const body: any = { model, temperature: r.temperature, max_tokens: r.maxTokens ?? 1200 };
+  if (p === 'openrouter' || p === 'custom') body.reasoning = { enabled: false };
   if (p === 'openrouter') {
-    body.reasoning = { enabled: false };
     body.usage = { include: true };
     if (r.plugins) body.plugins = r.plugins;
   }
@@ -188,8 +195,8 @@ async function openaiChat(settings: AppSettings, p: ProviderId, model: string, r
     if (res.status === 400 && adjustments < 4) {
       adjustments++;
       if (body.reasoning && /reasoning/i.test(text)) {
-        delete body.reasoning; // this model insists on reasoning; thinking counts against max_tokens
-        body.max_tokens = Math.max(body.max_tokens * 4, 4000);
+        delete body.reasoning; // this model insists on reasoning; thinking counts against output limit
+        boostOutputLimit(body);
         continue;
       }
       if ('temperature' in body && /temperature/i.test(text)) { delete body.temperature; continue; }
@@ -207,17 +214,36 @@ async function openaiChat(settings: AppSettings, p: ProviderId, model: string, r
     }
     let data: any;
     try { data = JSON.parse(text); } catch { lastError = `${PROVIDERS[p].label}: not JSON: ${text.slice(0, 120)}`; continue; }
-    const message = data.choices?.[0]?.message ?? {};
-    const content: string | undefined = message.content;
+    const choice = data.choices?.[0] ?? {};
+    const message = choice.message ?? {};
+    const finishReason: string = typeof choice.finish_reason === 'string' ? choice.finish_reason : '';
+    const reasoningText: string =
+      typeof message.reasoning_content === 'string' ? message.reasoning_content
+      : typeof message.reasoning === 'string' ? message.reasoning
+      : '';
+    const content = typeof message.content === 'string' && message.content.trim() ? message.content : '';
     const citations: string[] = (message.annotations ?? [])
       .filter((a: any) => a?.type === 'url_citation' && a.url_citation?.url)
       .map((a: any) => a.url_citation.url);
-    if (!content) { lastError = `Empty answer from ${model}`; continue; }
+    const costUsd = Number(data.usage?.cost) || 0;
+    if (!content) {
+      if (attempt >= 3 && reasoningText) {
+        try { return { value: extractJson(reasoningText), costUsd, citations }; } catch {}
+      }
+      lastError = finishReason ? `Empty answer from ${model} (${finishReason})` : `Empty answer from ${model}`;
+      if (jsonMode === 'schema') jsonMode = 'prompt';
+      if (finishReason === 'length' || reasoningText || (Number(body.max_completion_tokens ?? body.max_tokens) || 0) < 4000) {
+        boostOutputLimit(body);
+      }
+      if (!reasoningText && finishReason !== 'length' && body.reasoning && p === 'custom') delete body.reasoning;
+      continue;
+    }
     try {
-      return { value: extractJson(content), costUsd: Number(data.usage?.cost) || 0, citations };
+      return { value: extractJson(content), costUsd, citations };
     } catch (e: any) {
       lastError = e.message;
       if (jsonMode === 'schema') jsonMode = 'prompt';
+      if (finishReason === 'length' || reasoningText) boostOutputLimit(body);
     }
   }
   throw new ProviderError('provider_error', lastError || `${PROVIDERS[p].label} failed`);

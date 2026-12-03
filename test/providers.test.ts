@@ -167,3 +167,72 @@ test('model lists double as a connection test', async () => {
   assert.deepEqual(await listModels(settingsWith({ baseUrls: { mlx: base } }), 'mlx'), ['a', 'b']);
   await assert.rejects(listModels(settingsWith({ baseUrls: { mlx: 'http://127.0.0.1:1' } }), 'mlx'), (e: any) => e.code === 'unreachable');
 });
+
+test('custom (OmniRoute): sends reasoning disabled initially, removes it and boosts limit if refused with 400', async () => {
+  seen.length = 0;
+  script = (s) => {
+    if (s.body.reasoning) return { status: 400, body: { error: 'Unknown parameter: reasoning' } };
+    return { status: 200, body: oaiAnswer('{"title":"Adapted"}') };
+  };
+  const chat = makeChat(() => settingsWith({ baseUrls: { custom: base } }));
+  const out = await chat({ ...req('custom:cinf/glm-5.3-flash'), maxTokens: 400 });
+  assert.deepEqual(out.value, { title: 'Adapted' });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[0].body.reasoning, { enabled: false });
+  assert.equal(seen[1].body.reasoning, undefined);
+  assert.ok(seen[1].body.max_tokens >= 4000, `expected boosted max_tokens >= 4000, got ${seen[1].body.max_tokens}`);
+});
+
+test('OpenAI-compatible: on empty content (thinking exhaustion / strict schema), boosts max_tokens and falls back to prompt JSON', async () => {
+  seen.length = 0;
+  script = (s) => {
+    if ((s.body.max_tokens ?? 0) < 4000 || s.body.response_format) {
+      return {
+        status: 200,
+        body: { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'thinking step by step...' } }], usage: { cost: 0 } },
+      };
+    }
+    return { status: 200, body: oaiAnswer('{"title":"Recovered"}') };
+  };
+  const chat = makeChat(() => settingsWith({ baseUrls: { custom: base } }));
+  const out = await chat({ ...req('custom:cinf/glm-5.3-flash'), maxTokens: 400 });
+  assert.deepEqual(out.value, { title: 'Recovered' });
+  assert.equal(seen.length, 2);
+  assert.ok(seen[1].body.max_tokens >= 4000);
+  assert.equal(seen[1].body.response_format, undefined);
+  assert.match(seen[1].body.messages[0].content, /JSON Schema/);
+});
+
+test('OpenAI-compatible: boosts max_completion_tokens cleanly when max_tokens was replaced', async () => {
+  seen.length = 0;
+  script = (s) => {
+    if ('max_tokens' in s.body) {
+      return { status: 400, body: { error: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'." } };
+    }
+    if ((s.body.max_completion_tokens ?? 0) < 4000) {
+      return { status: 200, body: { choices: [{ finish_reason: 'length', message: { content: '' } }] } };
+    }
+    return { status: 200, body: oaiAnswer('{"title":"CompletionTokens"}') };
+  };
+  const chat = makeChat(() => settingsWith({ baseUrls: { openai: base }, keys: { openai: 'k' } }));
+  const out = await chat({ ...req('openai:o-model'), maxTokens: 400 });
+  assert.deepEqual(out.value, { title: 'CompletionTokens' });
+  assert.equal(seen.at(-1)!.body.max_tokens, undefined);
+  assert.ok(seen.at(-1)!.body.max_completion_tokens >= 4000);
+});
+
+test('OpenAI-compatible: recovers JSON from reasoning_content only on final attempt, and throws Empty answer otherwise', async () => {
+  seen.length = 0;
+  script = () => ({
+    status: 200,
+    body: { choices: [{ finish_reason: 'stop', message: { content: '', reasoning_content: 'Thought: {"title":"FromReasoning"}' } }] },
+  });
+  const chat = makeChat(() => settingsWith({ baseUrls: { custom: base } }));
+  const out = await chat(req('custom:cinf/glm-5.3-flash'));
+  assert.deepEqual(out.value, { title: 'FromReasoning' });
+  assert.equal(seen.length, 3);
+
+  seen.length = 0;
+  script = () => ({ status: 200, body: { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'no json' } }] } });
+  await assert.rejects(chat(req('custom:cinf/glm-5.3-flash')), (e: any) => e instanceof ProviderError && /Empty answer from cinf\/glm-5\.3-flash/.test(e.message));
+});
